@@ -1,0 +1,12 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "songbird-hooks",
+  "version": "0.2.0",
+  "description": "Songbird guardrails for Capy: scope locks, write and command guards, resume context, and the completion stop gate.",
+  "extensions": {
+    "ai.capy": {
+      "displayName": "Songbird Guardrails",
+      "hooks": "./hooks.ts"
+    }
+  }
+}
