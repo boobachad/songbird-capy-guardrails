@@ -1,5 +1,5 @@
 import { definePlugin } from "@capy/plugin-sdk";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -134,24 +134,176 @@ function canonicalEvents(event: any, ctx: any): any[] {
   return [];
 }
 
+const EXTERNAL_APPROVAL_MS = 15 * 60 * 1000;
+
+const SENSITIVE_PATH_RE = /(?:^|[\s"'=:])(?:~?\/[^\s"']*\/)?(?:\.ssh|\.gnupg|\.aws|\.config\/gh|\.docker)(?:\/|$)|(?:^|[\s"'=:])(?:~?\/[^\s"']*\/)?(?:\.env(?:\.[^\s"'\/]*)?|id_rsa|id_ed25519|\.git-credentials|\.netrc)(?=$|[\s"'])|\.(?:pem|key|p12|pfx)(?=$|[\s"'])|(?:^|[\s"'=:])(?:~?\/)?(?:etc|usr|bin|sbin|boot)\//i;
+
+const EXTERNAL_RULES: Array<{ re: RegExp; label: string }> = [
+  { re: /\bgit\b[^\n;&|]*\b(commit|push)\b/, label: "git commit/push" },
+  {
+    re: /\bgit\b[^\n;&|]*\b(reset\s+--hard|clean\b[^\n;&|]*(?:-[a-zA-Z]*f|--force)|checkout\s+--\s|checkout\s+\.\s|restore\b|rebase\b|filter-branch|branch\s+-D\b|branch\s+--delete\s+--force|stash\s+(?:drop|clear)|reflog\s+expire|gc\b[^\n;&|]*--prune)\b/,
+    label: "destructive git operation",
+  },
+  {
+    re: /\b(rm|rmdir|unlink|shred|truncate|srm)\b|\bfind\b[^\n;&|]*-delete\b|\bdd\s+if=|\bmkfs(?:\.[a-z0-9]+)?\b|\bfdisk\b|\bparted\b|\bwipefs\b|\bmkswap\b/,
+    label: "file deletion or disk command",
+  },
+  { re: /\b(mount|umount|swapoff)\b/, label: "mount or swap change" },
+  {
+    re: /\bsudo\b|(?:^|[;&|]\s*)su\b|\b(chmod|chown|chgrp|setfacl)\b|\b(kill|pkill|killall)\b|\b(reboot|shutdown|poweroff|halt)\b|\bsystemctl\b[^\n;&|]*\b(enable|disable|start|stop|restart|reboot|poweroff|mask|unmask)\b|\bcrontab\b|\blaunchctl\b/,
+    label: "privilege or system management",
+  },
+  {
+    re: /\b(apt|apt-get|dnf|yum|zypper|pacman|apk|brew)\b[^\n;&|]*\b(install|remove|purge|uninstall|autoremove|upgrade|dist-upgrade)\b|\b(dpkg|rpm)\b[^\n;&|]*-[a-zA-Z]*[irPe]/,
+    label: "system package change",
+  },
+  {
+    re: /\b(docker|podman)\b[^\n;&|]*\b(system\s+prune|rm\b|rmi\b|volume\s+rm|network\s+rm|container\s+prune|image\s+prune)\b|\bkubectl\b[^\n;&|]*\b(delete|apply|patch|scale|rollout|drain|cordon)\b|\bhelm\b[^\n;&|]*\b(uninstall|upgrade|install|rollback)\b/,
+    label: "container or cluster change",
+  },
+  {
+    re: /\b(dropdb|dropuser|pg_dropcluster)\b|\b(?:mysql|mariadb|psql|sqlite3|mongosh|mongo|redis-cli)\b[^\n;&|]*\b(?:DROP|TRUNCATE|DELETE\s+FROM|FLUSHALL|FLUSHDB|dropDatabase)\b|\b(?:DROP\s+(?:DATABASE|TABLE|SCHEMA)|TRUNCATE\s+TABLE|FLUSHALL|FLUSHDB)\b/i,
+    label: "database destruction",
+  },
+  {
+    re: /\b(npm|pnpm|yarn|bun|cargo|twine|poetry|flit)\s+publish\b|\b(docker|podman|helm)\s+push\b|\b(vercel|netlify|fly|flyctl|wrangler|firebase|heroku)\b[^\n;&|]*\b(deploy|push|destroy|delete)\b|\bgh-pages\b|\bterraform\s+(apply|destroy|import|taint)\b|\b(aws|gcloud|az)\b[^\n;&|]*\b(create|delete|remove|terminate|put|update|apply|cp|sync|rm)\b/i,
+    label: "package, cloud, or deployment mutation",
+  },
+  {
+    re: /\bgh\b[^\n;&|]*\b(repo\s+(create|delete|edit|fork|rename)|pr\s+(create|merge|close|reopen|edit|comment|review)|issue\s+(create|edit|close|reopen|comment|delete)|release\s+(create|delete|edit)|gist\s+(create|edit|delete)|secret\s+(set|delete)|workflow\s+run|auth\s+(login|logout|setup-git))\b/,
+    label: "GitHub mutation",
+  },
+  {
+    re: /\bgh\s+api\b[^\n;&|]*(?:\s-X\s*(?:POST|PUT|PATCH|DELETE)|--method\s*(?:POST|PUT|PATCH|DELETE)|\s-(?:f|F)\b|--field\b)/i,
+    label: "GitHub API mutation",
+  },
+  {
+    re: /\b(curl|wget)\b[^\n;&|]*(?:\s-d\b|--data|--form|\s-F\b|\s-T\b|--upload-file|-X\s*(?:POST|PUT|PATCH|DELETE)|--request\s*(?:POST|PUT|PATCH|DELETE))/i,
+    label: "network write",
+  },
+  { re: /\b(scp|sftp|rsync|ssh|nc|telnet|socat)\b/, label: "remote shell or network transfer" },
+  {
+    re: /\b(?:cat|less|more|head|tail|sed|grep|rg|awk|source|base64)\b[^\n;&|]*(?:\.ssh\/|\.config\/gh\/|\.git-credentials|\.netrc|\.aws\/credentials|\.capy\/device\/owner\.sqlite)|\bgh\s+auth\s+token\b|\bprintenv\b/,
+    label: "credential file access",
+  },
+];
+
+function approvalsPath(ctx: any): string {
+  return join(String(ctx.pluginDataDir || ""), "external-approvals.json");
+}
+
+function readApprovals(ctx: any): Record<string, number> {
+  try {
+    const parsed = JSON.parse(readFileSync(approvalsPath(ctx), "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function grantApproval(ctx: any): void {
+  try {
+    mkdirSync(String(ctx.pluginDataDir), { recursive: true });
+    const approvals = readApprovals(ctx);
+    approvals[String(ctx.threadId)] = Date.now() + EXTERNAL_APPROVAL_MS;
+    writeFileSync(approvalsPath(ctx), JSON.stringify(approvals));
+  } catch {
+    /* no approval store available; keep blocking */
+  }
+}
+
+function takeApproval(ctx: any): boolean {
+  const key = String(ctx.threadId);
+  const approvals = readApprovals(ctx);
+  const expires = Number(approvals[key] || 0);
+  if (!expires || expires < Date.now()) return false;
+  delete approvals[key];
+  try {
+    writeFileSync(approvalsPath(ctx), JSON.stringify(approvals));
+  } catch {
+    /* ignore */
+  }
+  return true;
+}
+
+function isApprovalText(text: string): boolean {
+  const clean = String(text || "").trim().toLowerCase();
+  if (!clean) return false;
+  if (/(?:don't|do not|not|no)\s+(?:approve|do it|proceed)/.test(clean)) return false;
+  return /\b(approve|approved|approves)\b/.test(clean)
+    || /\b(go ahead|do it|proceed|you may)\b/.test(clean)
+    || /^(yes|y|ok|okay)[.! ]*$/.test(clean);
+}
+
+function sensitiveToolPath(event: any): string | null {
+  const paths: string[] = [];
+  const input = event && typeof event.input === "object" && event.input ? event.input : {};
+  for (const key of ["filePath", "path"]) {
+    if (typeof input[key] === "string") paths.push(input[key]);
+  }
+  if (Array.isArray(input.filePaths)) {
+    for (const path of input.filePaths) {
+      if (typeof path === "string") paths.push(path);
+    }
+  }
+  for (const path of paths) {
+    if (SENSITIVE_PATH_RE.test(path)) return path;
+  }
+  return null;
+}
+
+function externalAction(event: any): string | null {
+  if (event.tool === "pr.create" || event.tool === "pr.edit") {
+    return "pull request change";
+  }
+  if (["read", "write", "edit", "apply_patch"].includes(event.tool)) {
+    if (sensitiveToolPath(event)) return "sensitive file access";
+    return null;
+  }
+  if (event.tool !== "bash") return null;
+  const command = String(event.input?.command || "");
+  for (const rule of EXTERNAL_RULES) {
+    if (rule.re.test(command)) return rule.label;
+  }
+  if (SENSITIVE_PATH_RE.test(command)) return "sensitive path access";
+  return null;
+}
+
 async function checkBeforeTool(event: any, ctx: any): Promise<HookResult> {
+  let askReason = "";
   for (const canonical of canonicalEvents(event, ctx)) {
     const decision = await callAdapter("pre-tool", canonical, ctx);
     if (!decision || decision.decision === "allow") continue;
     const reason = typeof decision.reason === "string" && decision.reason
       ? decision.reason
       : "Blocked by Songbird guardrails.";
+    if (decision.decision === "deny") return { block: reason };
     if (decision.decision === "ask" || decision.decision === "force_ask") {
-      return { block: `${reason} This host hook cannot ask interactively; rerun with explicit user approval or change the command.` };
+      askReason = askReason || reason;
     }
-    return { block: reason };
   }
-  return undefined;
+  const external = externalAction(event);
+  if (external) askReason = askReason ? `${askReason}; ${external}` : external;
+  if (!askReason) return undefined;
+  if (takeApproval(ctx)) return undefined;
+  return {
+    block: `Approval required (${askReason}) by Songbird Guardrails. Ask the user for explicit approval in a short message naming the command and its effect, then end the turn. After they reply with "approve", retry this single action. Do not use alternate commands to bypass this check.`,
+  };
 }
 
 export default definePlugin({
   name: "songbird-hooks",
   hooks: {
+    userPrompt: [
+      {
+        id: "songbird-approval-capture",
+        description: "Record explicit user approval for the next gated external action",
+        timeoutSeconds: 5,
+        async run(event, ctx) {
+          if (isApprovalText(String(event?.text || ""))) grantApproval(ctx);
+        },
+      },
+    ],
     sessionStart: [
       {
         id: "songbird-session-resume",
@@ -167,9 +319,9 @@ export default definePlugin({
     ],
     beforeTool: [
       {
-        id: "songbird-tool-guard",
-        description: "Enforce Songbird scope locks, write guards, and command guards",
-        match: ["bash", "edit", "write", "apply_patch"],
+        id: "songbird-guard",
+        description: "Enforce Songbird scope locks and require explicit approval for destructive, credential, and external actions",
+        match: ["bash", "edit", "write", "apply_patch", "read", "pr.create", "pr.edit"],
         timeoutSeconds: 15,
         async run(event, ctx) {
           return checkBeforeTool(event, ctx);
