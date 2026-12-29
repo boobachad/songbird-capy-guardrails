@@ -1,5 +1,6 @@
 import { definePlugin } from "@capy/plugin-sdk";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -134,9 +135,10 @@ function canonicalEvents(event: any, ctx: any): any[] {
   return [];
 }
 
-const EXTERNAL_APPROVAL_MS = 15 * 60 * 1000;
+const EXTERNAL_APPROVAL_MS = 10 * 60 * 1000;
+const PENDING_APPROVAL_MS = 10 * 60 * 1000;
 
-const SENSITIVE_PATH_RE = /(?:^|[\s"'=:])(?:~?\/[^\s"']*\/)?(?:\.ssh|\.gnupg|\.aws|\.config\/gh|\.docker)(?:\/|$)|(?:^|[\s"'=:])(?:~?\/[^\s"']*\/)?(?:\.env(?:\.[^\s"'\/]*)?|id_rsa|id_ed25519|\.git-credentials|\.netrc)(?=$|[\s"'])|\.(?:pem|key|p12|pfx)(?=$|[\s"'])|(?:^|[\s"'=:])(?:~?\/)?(?:etc|usr|bin|sbin|boot)\//i;
+const SENSITIVE_PATH_RE = /(?:^|[\s"'=:])(?:~?\/[^\s"']*\/)?(?:\.ssh|\.gnupg|\.aws|\.config\/gh|\.docker)(?:\/|$)|(?:^|[\s"'=:])(?:~?\/[^\s"']*\/)?(?:\.env(?:\.[^\s"'\/]*)?|id_rsa|id_ed25519|\.git-credentials|\.netrc)(?=$|[\s"'])|\.(?:pem|key|p12|pfx)(?=$|[\s"'])|(?:^|[\s"'=:])(?:~?\/)?(?:etc|usr|bin|sbin|boot)\/|external-approvals\.json/i;
 
 const EXTERNAL_RULES: Array<{ re: RegExp; label: string }> = [
   { re: /\bgit\b[^\n;&|]*\b(commit|push)\b/, label: "git commit/push" },
@@ -186,13 +188,57 @@ const EXTERNAL_RULES: Array<{ re: RegExp; label: string }> = [
     re: /\b(?:cat|less|more|head|tail|sed|grep|rg|awk|source|base64)\b[^\n;&|]*(?:\.ssh\/|\.config\/gh\/|\.git-credentials|\.netrc|\.aws\/credentials|\.capy\/device\/owner\.sqlite)|\bgh\s+auth\s+token\b|\bprintenv\b/,
     label: "credential file access",
   },
+  {
+    re: /\b(?:eval|exec)\b|\b(?:bash|sh|zsh|dash|ksh|fish)\b[^\n;&|]*\s-[a-zA-Z]*c\b|\bpython[0-9.]*\s+-[cE]\b|\bnode\s+(?:-e|--eval)\b|\bperl\s+-[eE]\b|\bruby\s+-e\b|\bphp\s+-r\b/,
+    label: "dynamic command execution",
+  },
+  {
+    re: /(?:^|[^$])\$\(|`[^`]+`|\b(?:base64|xxd)\b[^\n;&|]*(?:-d\b|-D\b|--decode)|openssl\b[^\n;&|]*\benc\b[^\n;&|]*-d\b/,
+    label: "obfuscated command payload",
+  },
+  {
+    re: /\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b|\|\s*(?:python[0-9.]*|node|perl|ruby)\b|\bxargs\b/,
+    label: "piped or batch execution",
+  },
+  {
+    re: /[$][A-Za-z_{]|[<>]\(|<<\s*[A-Za-z_'"]/,
+    label: "shell expansion or process substitution",
+  },
+  {
+    re: /\bgit\b[^\n;&|]*\b(?:config|alias)\b|\bgit\b\s+-c\b/,
+    label: "git configuration change",
+  },
+  {
+    re: /\bsed\b[^\n;&|]*\s-[a-zA-Z]*i\b|\bperl\b[^\n;&|]*\s-[a-zA-Z]*i\b/,
+    label: "in-place file mutation",
+  },
 ];
+
+function normalizeCommandText(command: string): string {
+  return command
+    .replace(/\\(.)/g, "$1")
+    .replace(/["']/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+interface PendingApproval {
+  digest: string;
+  label: string;
+  expiresAt: number;
+}
+
+interface ApprovalRecord {
+  grantDigest?: string;
+  grantExpiresAt?: number;
+  pending?: PendingApproval;
+}
 
 function approvalsPath(ctx: any): string {
   return join(String(ctx.pluginDataDir || ""), "external-approvals.json");
 }
 
-function readApprovals(ctx: any): Record<string, number> {
+function readApprovals(ctx: any): Record<string, ApprovalRecord> {
   try {
     const parsed = JSON.parse(readFileSync(approvalsPath(ctx), "utf8"));
     return parsed && typeof parsed === "object" ? parsed : {};
@@ -201,28 +247,92 @@ function readApprovals(ctx: any): Record<string, number> {
   }
 }
 
-function grantApproval(ctx: any): void {
+function writeApprovals(ctx: any, approvals: Record<string, ApprovalRecord>): void {
   try {
     mkdirSync(String(ctx.pluginDataDir), { recursive: true });
-    const approvals = readApprovals(ctx);
-    approvals[String(ctx.threadId)] = Date.now() + EXTERNAL_APPROVAL_MS;
     writeFileSync(approvalsPath(ctx), JSON.stringify(approvals));
   } catch {
     /* no approval store available; keep blocking */
   }
 }
 
-function takeApproval(ctx: any): boolean {
+function appendAudit(ctx: any, entry: { tool?: string; digest?: string; label?: string; decision: string }): void {
+  try {
+    mkdirSync(String(ctx.pluginDataDir), { recursive: true });
+    const line = JSON.stringify({
+      ts: new Date().toISOString(),
+      threadId: String(ctx.threadId || ""),
+      tool: entry.tool || "",
+      digest: entry.digest ? entry.digest.slice(0, 12) : "",
+      label: entry.label || "",
+      decision: entry.decision,
+    });
+    appendFileSync(join(String(ctx.pluginDataDir), "songbird-guard-audit.jsonl"), `${line}\n`);
+  } catch {
+    /* audit is best-effort; never fail open because logging failed */
+  }
+}
+
+function actionDigest(event: any): string {
+  const tool = String(event?.tool || "");
+  const input = event && typeof event.input === "object" && event.input ? event.input : {};
+  let canonical: string;
+  if (tool === "bash") {
+    canonical = `bash:${String(input.command || "")}`;
+  } else if (tool === "apply_patch") {
+    canonical = `apply_patch:${String(input.patch || "")}`;
+  } else if (tool === "write" || tool === "edit" || tool === "read") {
+    const path = [input.filePath, input.path].filter((v) => typeof v === "string").join("|");
+    canonical = `${tool}:${path}`;
+  } else {
+    canonical = `${tool}:${JSON.stringify(input)}`;
+  }
+  return createHash("sha256").update(canonical).digest("hex");
+}
+
+function recordPendingApproval(ctx: any, digest: string, label: string): void {
   const key = String(ctx.threadId);
   const approvals = readApprovals(ctx);
-  const expires = Number(approvals[key] || 0);
-  if (!expires || expires < Date.now()) return false;
+  const existing = approvals[key];
+  const now = Date.now();
+  const keepGrant = Boolean(
+    existing &&
+      existing.grantDigest &&
+      existing.grantExpiresAt &&
+      existing.grantExpiresAt > now,
+  );
+  approvals[key] = {
+    ...(keepGrant
+      ? {
+          grantDigest: existing?.grantDigest,
+          grantExpiresAt: existing?.grantExpiresAt,
+        }
+      : {}),
+    pending: { digest, label, expiresAt: now + PENDING_APPROVAL_MS },
+  };
+  writeApprovals(ctx, approvals);
+}
+
+function grantApproval(ctx: any): void {
+  const key = String(ctx.threadId);
+  const approvals = readApprovals(ctx);
+  const record = approvals[key];
+  if (!record || !record.pending || record.pending.expiresAt < Date.now()) return;
+  approvals[key] = {
+    grantDigest: record.pending.digest,
+    grantExpiresAt: Date.now() + EXTERNAL_APPROVAL_MS,
+  };
+  writeApprovals(ctx, approvals);
+}
+
+function takeApproval(ctx: any, digest: string): boolean {
+  const key = String(ctx.threadId);
+  const approvals = readApprovals(ctx);
+  const record = approvals[key];
+  if (!record || !record.grantDigest || record.grantDigest !== digest) return false;
+  if (!record.grantExpiresAt || record.grantExpiresAt < Date.now()) return false;
   delete approvals[key];
-  try {
-    writeFileSync(approvalsPath(ctx), JSON.stringify(approvals));
-  } catch {
-    /* ignore */
-  }
+  writeApprovals(ctx, approvals);
   return true;
 }
 
@@ -230,9 +340,7 @@ function isApprovalText(text: string): boolean {
   const clean = String(text || "").trim().toLowerCase();
   if (!clean) return false;
   if (/(?:don't|do not|not|no)\s+(?:approve|do it|proceed)/.test(clean)) return false;
-  return /\b(approve|approved|approves)\b/.test(clean)
-    || /\b(go ahead|do it|proceed|you may)\b/.test(clean)
-    || /^(yes|y|ok|okay)[.! ]*$/.test(clean);
+  return /^approve[.!]*$/.test(clean);
 }
 
 function sensitiveToolPath(event: any): string | null {
@@ -261,11 +369,12 @@ function externalAction(event: any): string | null {
     return null;
   }
   if (event.tool !== "bash") return null;
-  const command = String(event.input?.command || "");
+  const rawCommand = String(event.input?.command || "");
+  const command = normalizeCommandText(rawCommand);
   for (const rule of EXTERNAL_RULES) {
-    if (rule.re.test(command)) return rule.label;
+    if (rule.re.test(rawCommand) || rule.re.test(command)) return rule.label;
   }
-  if (SENSITIVE_PATH_RE.test(command)) return "sensitive path access";
+  if (SENSITIVE_PATH_RE.test(rawCommand) || SENSITIVE_PATH_RE.test(command)) return "sensitive path access";
   return null;
 }
 
@@ -285,9 +394,15 @@ async function checkBeforeTool(event: any, ctx: any): Promise<HookResult> {
   const external = externalAction(event);
   if (external) askReason = askReason ? `${askReason}; ${external}` : external;
   if (!askReason) return undefined;
-  if (takeApproval(ctx)) return undefined;
+  const digest = actionDigest(event);
+  if (takeApproval(ctx, digest)) {
+    appendAudit(ctx, { tool: event.tool, digest, label: askReason, decision: "approved-retry" });
+    return undefined;
+  }
+  recordPendingApproval(ctx, digest, askReason);
+  appendAudit(ctx, { tool: event.tool, digest, label: askReason, decision: "blocked" });
   return {
-    block: `Approval required (${askReason}) by Songbird Guardrails. Ask the user for explicit approval in a short message naming the command and its effect, then end the turn. After they reply with "approve", retry this single action. Do not use alternate commands to bypass this check.`,
+    block: `Approval required (${askReason}) by Songbird Guardrails. Ask the user for explicit approval in a short message naming the command and its effect, then end the turn. After they reply with exactly "approve", retry this single action. The approval is bound to this exact action and single-use. Do not use alternate commands to bypass this check.`,
   };
 }
 
@@ -323,6 +438,7 @@ export default definePlugin({
         description: "Enforce Songbird scope locks and require explicit approval for destructive, credential, and external actions",
         match: ["bash", "edit", "write", "apply_patch", "read", "pr.create", "pr.edit"],
         timeoutSeconds: 15,
+        onFailure: "block",
         async run(event, ctx) {
           return checkBeforeTool(event, ctx);
         },
